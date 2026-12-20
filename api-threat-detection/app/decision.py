@@ -232,6 +232,8 @@ def explain(results, weights, final, verdict, fast_reasons, agg=None, excluded=N
     excluded = excluded or {}
     t1, t2 = thresholds
     atype = classify(results, final)
+    if verdict == "ALLOW":                 # an allowed request is not an attack, even if one agent guessed one
+        atype = "normal"
     contrib = (agg.contributions if agg else
                {n: weights.get(n, 1.0) * r.confidence * r.score for n, r in results.items()})
     lead = max(contrib, key=contrib.get) if contrib and max(contrib.values()) > 0 else None
