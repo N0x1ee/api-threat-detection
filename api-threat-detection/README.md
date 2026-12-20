@@ -9,10 +9,10 @@ pip install -r requirements.txt
 python run.py
 ```
 
-Your browser opens at http://localhost:8000. The first run trains the three agents (a few seconds).
+The React dashboard runs separately on http://127.0.0.1:5173. The Flask backend redirects `/` and `/login` to that app. The first run trains the three agents (a few seconds).
 Evaluation: `python evaluate.py` (1–2 minutes). Writes `results/evaluation.md`, `results/evaluation.json` and, if matplotlib is installed, `results/reliability.png`.
 
-Tests: `python -m unittest discover -s tests -t .` (58 tests, under 10 seconds; password hashing is slow on purpose).
+Tests: `python -m unittest discover -s tests -t .` (71 tests, under 10 seconds; password hashing is slow on purpose).
 
 ## Configuration
 
@@ -20,7 +20,7 @@ Every tunable number is in `config.json`: thresholds, aggregation mode (A/B/C), 
 
 ## Gateway and demo API
 
-`python run.py` starts two things: the System on port 8000 (dashboard + gateway) and a small **demo shop API** on `127.0.0.1:8001`, which the gateway protects. Send traffic to `http://localhost:8000/gateway/<path>`:
+`python run.py` starts two things: the System on port 8010 (API + gateway) and a small **demo shop API** on `127.0.0.1:8001`, which the gateway protects. Send traffic to `http://localhost:8010/gateway/<path>`:
 
 - **ALLOW and FLAG** are forwarded to the shop API, and its real response is returned. FLAG also goes to the review queue.
 - **BLOCK** returns `403 {"error": "request blocked", "request_id": ...}`. Nothing is forwarded, and no score, rule or explanation is revealed.
@@ -79,7 +79,7 @@ This runs two containers: `system` (published on port 8000) and `demo-api` (inte
 3. In **Try one request**, pick *Normal search* (cleared by the fast filter in about 1 ms), then *SQL injection, obfuscated* (caught although never seen in training). *Normal, but contains an apostrophe* scores low but may land in FLAG. Be ready to explain that: the fast filter is cautious about apostrophes, and the agents decide.
 4. Pick *Probe of a hidden admin page*. Only the **behavior** agent sees this one. This shows why confidence-weighted voting beats simple majority voting.
 5. Use the **Review queue** to allow or block flagged requests. Those clicks feed the adaptive weights.
-6. Show the real gateway: `curl -i "http://localhost:8000/gateway/products"` is forwarded to the demo shop API and returns its JSON. `curl -i "http://localhost:8000/gateway/search?q=%27+OR+1%3D1--"` returns **403** with only an error and a request ID. The attacker learns nothing about scores or rules, and the request never reaches the shop API (check `demo_api/access.log`). The explanation is on the dashboard, under the same request ID.
+6. Show the real gateway: `curl -i "http://localhost:8010/gateway/products"` is forwarded to the demo shop API and returns its JSON. `curl -i "http://localhost:8010/gateway/search?q=%27+OR+1%3D1--"` returns **403** with only an error and a request ID. The attacker learns nothing about scores or rules, and the request never reaches the shop API (check `demo_api/access.log`). The explanation is on the dashboard, under the same request ID.
 
 ## How the code maps to the proposal
 
@@ -87,19 +87,19 @@ This runs two containers: `system` (published on port 8000) and `demo-api` (inte
 |---|---|
 | Fast filter, under 5 ms | `app/pipeline.py` FastFilter (rules + decision cache) |
 | Agent 1: Isolation Forest | `app/agents.py` AnomalyAgent (same model) |
-| Agent 2: character-level CNN | `app/agents.py` PayloadAgent (character n-gram model, see below) |
-| Agent 3: LSTM | `app/agents.py` BehaviorAgent (Markov sequence model, see below) |
+| Agent 2: character-level CNN | `app/cnn_payload.py` CNNPayloadAgent (not ready - no trained weights; n-gram baseline in use) |
+| Agent 3: LSTM | `app/behavior_lstm.py` LSTMBehaviorAgent (trained, `weights/behavior_lstm.npz`) |
 | Agents run in parallel | ThreadPoolExecutor, 3 workers, shared timeout (`agents.timeout_ms`); a slow or broken agent is left out and the decision is marked degraded |
 | Confidence-weighted voting | `app/decision.py` aggregate(): mode A (ours), B (equal average) and C (majority vote), chosen in `config.json` |
 | Weights update automatically | `app/decision.py` WeightManager: MCC per agent, moving average toward relative performance, bounded 0.1–2.0, max change 0.2 per update, skipped if fewer than 30 attacks in the window. Every update is stored in the `weight_updates` table and reloaded on restart. Every 100 labels in the demo config (SRS default 1,000) |
 | Explainable AI | `app/decision.py` explain(): plain text plus a structured part (scores, confidences, weights, contributions, thresholds, missing agents) |
 | If every agent fails | Failure policy in `config.json`: `fail_open_flag` (forward and FLAG for review, default) or `fail_closed` (BLOCK) |
-| Dashboard and audit log | `static/index.html`, SQLite file `audit.db` |
+| Dashboard and audit log | React app in `../frontend`, SQLite file `audit.db` |
 
 ## Differences from the written proposal (say this before they ask)
 
 - **Spring Boot, Kafka, Go, Redis, PostgreSQL and React are replaced** by one Python process with SQLite and an in-memory cache. Docker Compose is provided (two containers). Reason: it must run on any lab machine without setup. The pipeline stages are the same, and each is its own class, so each can be moved into its own service later.
-- **The CNN and LSTM are replaced** by lighter models with the same job (read the payload, learn sequences). They train in seconds and need no GPU or TensorFlow. If your teachers require deep learning, swap those two classes in `app/agents.py`. They only need `analyze()` to return a score and a confidence.
+- **The character-level CNN payload agent is not ready yet** (more research/training data needed); the system currently uses the character n-gram + logistic regression baseline, which trains in seconds and needs no GPU or TensorFlow. The LSTM behaviour agent **is** trained and integrated (`weights/behavior_lstm.npz`); the Markov chain remains available as a baseline. If your teachers require the CNN, swap the payload class in `app/agents.py` / `app/cnn_payload.py` - it only needs `analyze()` to return a score and a confidence.
 - **The dashboard refreshes by polling every 1.2 seconds**, not by WebSocket.
 - **Explanations are template text** filled with what the models actually found. A language model does not write them.
 - **Adaptive weights need labels.** In the demo, labels come from the simulator and from analyst clicks. With real traffic you only have analyst clicks.
@@ -128,8 +128,7 @@ app/pipeline.py       session store, fast filter, parallel agents, audit log
 app/server.py         gateway (identity, rate limit, forwarding), dashboard API, simulator
 app/auth.py           accounts, password hashing, sessions, roles, CSRF, lockout
 manage_users.py       add / change / disable dashboard accounts
-static/login.html     sign-in page
 demo_api/app.py       the demo shop API the gateway protects
 Dockerfile, docker-compose.yml   two-container deployment
-static/index.html     dashboard
+../frontend/          React dashboard and lab
 ```
