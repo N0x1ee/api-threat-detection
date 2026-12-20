@@ -25,7 +25,7 @@ class AuthUnitTest(unittest.TestCase):
     def test_password_is_hashed(self):                       # SEC-009
         stored = self.auth.db.execute("SELECT password_hash FROM users").fetchone()[0]
         self.assertNotIn(PW, stored)
-        self.assertTrue(stored.startswith(("scrypt:", "pbkdf2:")))
+        self.assertTrue(stored.startswith("$argon2"))
 
     def test_weak_or_invalid_rejected(self):
         for name, pw in (("bob", "short"), ("bob", "password"), ("b", PW), ("bob bad", PW)):
@@ -105,9 +105,8 @@ class AccessControlTest(unittest.TestCase):
         self.assertEqual(self.c.post("/api/reset").status_code, 401)
         r = self.c.get("/")
         self.assertEqual(r.status_code, 302)
-        self.assertIn("/login", r.headers["Location"])
-        self.assertEqual(self.c.get("/static/index.html").status_code, 302)
-        self.assertEqual(self.c.get("/login").status_code, 200)
+        self.assertIn("5173", r.headers["Location"])
+        self.assertEqual(self.c.get("/login").status_code, 302)
         self.assertEqual(self.c.get("/health").status_code, 200)
 
     def test_cookie_flags(self):                             # ADD-28
@@ -128,6 +127,8 @@ class AccessControlTest(unittest.TestCase):
                                      headers={"X-CSRF-Token": csrf}).status_code, 200)
         self.assertEqual(self.c.post("/api/reset", headers={"X-CSRF-Token": csrf}).status_code, 403)
         self.assertEqual(self.c.get("/api/auth/events").status_code, 403)
+        self.assertEqual(self.c.patch("/api/users/admin1", json={"role": "analyst"},
+                                      headers={"X-CSRF-Token": csrf}).status_code, 403)
 
     def test_admin_can_reset(self):
         csrf = self.login("admin1")
@@ -163,6 +164,20 @@ class AccessControlTest(unittest.TestCase):
     def test_gateway_stays_public(self):
         r = self.c.get("/gateway/help", headers={"User-Agent": "Mozilla/5.0"})
         self.assertNotEqual(r.status_code, 401)              # the protected API's traffic never needs a login
+
+    def test_admin_user_management(self):
+        csrf = self.login("admin1")
+        r = self.c.post("/api/users", json={"username": "newanalyst", "password": "good-password-9", "role": "analyst"},
+                        headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 201)
+        r = self.c.patch("/api/users/newanalyst", json={"role": "admin"}, headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.post("/login", json={"username": "newanalyst", "password": "good-password-9"}).status_code, 200)
+        csrf = self.login("admin1")
+        r = self.c.post("/api/users/newanalyst/reset-password", json={"password": "another-password-9"},
+                        headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.post("/login", json={"username": "newanalyst", "password": "another-password-9"}).status_code, 200)
 
     def test_login_lockout_returns_429(self):
         for _ in range(5):
