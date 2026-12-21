@@ -12,7 +12,7 @@ from app.pipeline import Pipeline
 from app.server import create_app
 from app.training import load_or_train
 
-PORT = int(os.environ.get("PORT", 8000))
+PORT = int(os.environ.get("PORT", 8010))
 
 if __name__ == "__main__":
     try:
@@ -27,6 +27,21 @@ if __name__ == "__main__":
         serve_in_thread("127.0.0.1", cfg["gateway"]["demo_api_port"])
         print(f"  Demo shop API (protected, local only) -> http://127.0.0.1:{cfg['gateway']['demo_api_port']}")
     agents = load_or_train()
+    # Use the models a teammate has already trained (do not retrain or modify them).
+    # Behaviour: prefer the trained LSTM when it is available; fall back to the Markov baseline.
+    models_cfg = cfg.get("agents", {}).get("models", {})
+    if models_cfg.get("behavior") == "lstm":
+        lstm_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", "behavior_lstm.npz")
+        if os.path.exists(lstm_path):
+            from app.behavior_lstm import LSTMBehaviorAgent
+            agents = (agents[0], agents[1], LSTMBehaviorAgent(lstm_path))
+        else:
+            print("  Trained behaviour LSTM not found; using the Markov baseline.")
+    # Payload CNN is not trained yet (no weights): keep the n-gram baseline.
+    if models_cfg.get("payload") == "cnn":
+        cnn_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", "payload_cnn.npz")
+        if not os.path.exists(cnn_path):
+            print("  Payload CNN weights not found; using the n-gram baseline (CNN not ready).")
     db_path = os.environ.get("AUDIT_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit.db"))
     try:
         pipeline = Pipeline(agents, db_path, cfg=cfg)
@@ -48,7 +63,9 @@ if __name__ == "__main__":
         print("\n  No accounts yet. Create the first administrator account.")
         create_interactive(auth, role="admin")
     app = create_app(pipeline, cfg, auth)
-    print(f"\n  Dashboard ->  http://localhost:{PORT}"
+    frontend = os.environ.get("FRONTEND_URL", "http://127.0.0.1:5173")
+    print(f"\n  React UI  ->  {frontend}"
+          f"\n  API       ->  http://localhost:{PORT}"
           f"\n  Gateway   ->  http://localhost:{PORT}/gateway/<path>   (e.g. /gateway/products)"
           f"\n  Press Ctrl+C to stop.\n")
     if not os.environ.get("NO_BROWSER"):

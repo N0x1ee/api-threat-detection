@@ -1,5 +1,6 @@
 audit.db
 models/
+uploads/
 demo_api/access.log
 .env
 __pycache__/

@@ -12,7 +12,6 @@ Gateway behaviour (SRS v1.1 Section 4.1, 4.3, 4.6, ADD-32):
 import hashlib
 import logging
 import os
-import random
 import threading
 import time
 import urllib.error
@@ -22,13 +21,14 @@ from collections import OrderedDict, deque
 
 from flask import Flask, Response, g, jsonify, redirect, request
 
+from . import datasets
 from .auth import COOKIE_NAME, Auth, AuthError
-from .traffic import ATTACK_KINDS, generate_session, mixed_sessions, normalize_endpoint
+from .traffic import ATTACK_KINDS, normalize_endpoint
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 log = logging.getLogger("gateway")
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://127.0.0.1:5173")
 
-PUBLIC_PATHS = {"/login", "/health", "/static/login.html", "/static/chart.umd.js", "/favicon.ico"}
+PUBLIC_PATHS = {"/login", "/health", "/favicon.ico"}
 ADMIN_ONLY = {"/api/reset", "/api/auth/events", "/api/users"}
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
 SESSION_COOKIES = ("session", "sessionid", "PHPSESSID", "JSESSIONID", "connect.sid")
@@ -98,46 +98,108 @@ def forward(upstream, method, path, query, body, headers, request_id, timeout):
 
 
 class Simulator:
+    """Runs a labelled traffic sample in the background with a visible clock."""
+
     def __init__(self, pipeline):
         self.pipe, self.thread = pipeline, None
-        self.state = {"running": False, "done": 0, "total": 0, "mode": ""}
+        self.state = self._idle()
         self.stop_flag = False
+        self.resume = threading.Event()
+        self.resume.set()
+        self.lock = threading.Lock()
 
-    def start(self, mode, sessions, novel, delay=0.03):
+    @staticmethod
+    def _idle():
+        return {"run_id": None, "status": "idle", "done": 0, "total": 0, "mode": "",
+                "dataset": "synthetic", "attack_types": [], "injection": False,
+                "disabled": [], "started_at": None, "paused_at": None, "paused_total": 0.0,
+                "duration_s": 0, "reason": None, "final_elapsed": None}
+
+    def start(self, dataset, sessions, novel, delay=0.125, disabled=None, duration_s=0,
+              intensity=0.3, seed=99, attack_types=None, injection=False):
         if self.thread and self.thread.is_alive():
             return False
-        rng, t0 = random.Random(), time.time()
-        if mode == "mixed":
-            reqs = mixed_sessions(rng, sessions, t0, novel_share=0.4 if novel else 0.0)
-        else:
-            reqs, t = [], t0
-            for _ in range(sessions):
-                s = generate_session(rng, mode, t, novel=novel)
-                reqs += s
-                t = s[-1]["ts"] + 1
+        attack_types = attack_types or ATTACK_KINDS
+        reqs = datasets.build(dataset, sessions, seed=seed, attack_types=attack_types,
+                              intensity=intensity, novel=novel, injection=injection)
         self.stop_flag = False
-        self.state = {"running": True, "done": 0, "total": len(reqs), "mode": mode}
+        self.resume.set()
+        self.state = {**self._idle(), "run_id": uuid.uuid4().hex[:8], "status": "running",
+                      "total": len(reqs), "mode": dataset, "dataset": dataset,
+                      "disabled": list(disabled or []), "attack_types": attack_types,
+                      "injection": injection, "started_at": time.time(), "duration_s": duration_s}
         self.thread = threading.Thread(target=self._run, args=(reqs, delay), daemon=True)
         self.thread.start()
         return True
 
+    def pause(self):
+        if self.state["status"] == "running":
+            self.state["status"] = "paused"
+            self.state["paused_at"] = time.time()
+            self.resume.clear()
+            return True
+        return False
+
+    def unpause(self):
+        if self.state["status"] == "paused":
+            self.state["paused_total"] += time.time() - self.state["paused_at"]
+            self.state["paused_at"] = None
+            self.state["status"] = "running"
+            self.resume.set()
+            return True
+        return False
+
+    def stop(self):
+        self.stop_flag = True
+        self.resume.set()
+        if self.state["status"] in ("running", "paused"):
+            self.state["final_elapsed"] = self._elapsed()
+            self.state["status"] = "cancelled"
+            self.state["reason"] = "stopped by user"
+
+    def _elapsed(self):
+        if not self.state["started_at"]:
+            return 0.0
+        if self.state.get("final_elapsed") is not None:
+            return self.state["final_elapsed"]
+        paused = self.state["paused_total"]
+        if self.state["paused_at"]:
+            paused += time.time() - self.state["paused_at"]
+        return time.time() - self.state["started_at"] - paused
+
+    def snapshot(self):
+        s = dict(self.state)
+        s["elapsed_s"] = round(self._elapsed(), 1)
+        s["remaining_s"] = round(max(0.0, self.state["duration_s"] - s["elapsed_s"]), 1) if self.state["duration_s"] else None
+        s["actual_rps"] = round(s["done"] / s["elapsed_s"], 1) if s["elapsed_s"] else 0
+        return s
+
     def _run(self, reqs, delay):
+        timed_out = False
         for r in reqs:
             if self.stop_flag:
                 break
+            self.resume.wait()
+            if self.state["duration_s"] and self._elapsed() >= self.state["duration_s"]:
+                timed_out = True
+                break
             r.setdefault("request_id", uuid.uuid4().hex)
             r.setdefault("identity_source", "simulator")
-            self.pipe.process(r, learn=True)
+            r["ts"] = time.time()                  # keep live decisions after the run start
+            self.pipe.process(r, learn=True, disabled=self.state["disabled"])
             self.state["done"] += 1
             time.sleep(delay)
-        self.state["running"] = False
+        if self.state["status"] not in ("cancelled",):
+            self.state["final_elapsed"] = self._elapsed()
+            self.state["status"] = "completed"
+            self.state["reason"] = "timer complete" if timed_out else "dataset exhausted"
 
 
 def create_app(pipeline, cfg=None, auth=None):
     cfg = cfg or pipeline.cfg
     gw = cfg["gateway"]
     auth = auth or Auth(":memory:", cfg.get("auth"))
-    app = Flask(__name__, static_folder=os.path.join(ROOT, "static"), static_url_path="/static")
+    app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024     # hard cap on what Flask will read at all
     sim = Simulator(pipeline)
     limiter = RateLimiter(gw["rate_limit"]["max_requests"], gw["rate_limit"]["window_s"])
@@ -152,7 +214,7 @@ def create_app(pipeline, cfg=None, auth=None):
         admin-only paths need the admin role; state-changing calls need the CSRF token."""
         path = request.path
         g.user = g.role = None
-        if path.startswith("/gateway/") or path in PUBLIC_PATHS:
+        if path == "/" or path.startswith("/gateway/") or path in PUBLIC_PATHS:
             return None
         sess = auth.session(request.cookies.get(COOKIE_NAME))
         if not sess:
@@ -162,7 +224,7 @@ def create_app(pipeline, cfg=None, auth=None):
         g.user, g.role, g.session = sess["user"], sess["role"], sess
         if request.method in STATE_CHANGING and not auth.csrf_ok(sess, request.headers.get("X-CSRF-Token")):
             return jsonify(error="missing or invalid CSRF token"), 403
-        if path in ADMIN_ONLY and sess["role"] != "admin":
+        if (path in ADMIN_ONLY or path.startswith("/api/users/")) and sess["role"] != "admin":
             return jsonify(error="administrator role required"), 403
         return None
 
@@ -182,13 +244,11 @@ def create_app(pipeline, cfg=None, auth=None):
 
     @app.get("/")
     def index():
-        return app.send_static_file("index.html")
+        return redirect(FRONTEND_URL)       # the React app is the only dashboard
 
     @app.get("/login")
     def login_page():
-        if auth.session(request.cookies.get(COOKIE_NAME)):
-            return redirect("/")
-        return app.send_static_file("login.html")
+        return redirect(FRONTEND_URL)
 
     @app.post("/login")
     def login():
@@ -222,6 +282,41 @@ def create_app(pipeline, cfg=None, auth=None):
     @app.get("/api/users")
     def users():
         return jsonify(users=auth.list_users())
+
+    @app.post("/api/users")
+    def create_user():
+        d = request.get_json(silent=True) or {}
+        try:
+            auth.add_user(d.get("username", ""), d.get("password", ""), d.get("role", "analyst"))
+        except AuthError as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(ok=True), 201
+
+    @app.patch("/api/users/<username>")
+    def update_user(username):
+        d = request.get_json(silent=True) or {}
+        if "password" in d and d.get("password"):
+            try:
+                auth.set_password(username, d["password"])
+            except AuthError as e:
+                return jsonify(error=str(e)), 400
+        if "role" in d:
+            try:
+                auth.set_role(username, d["role"])
+            except AuthError as e:
+                return jsonify(error=str(e)), 400
+        if "active" in d:
+            auth.set_active(username, bool(d["active"]))
+        return jsonify(ok=True)
+
+    @app.post("/api/users/<username>/reset-password")
+    def reset_user_password(username):
+        d = request.get_json(silent=True) or {}
+        try:
+            auth.set_password(username, d.get("password", ""))
+        except AuthError as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(ok=True)
 
     @app.get("/health")
     def health():                           # public: status only, no detail
@@ -280,25 +375,93 @@ def create_app(pipeline, cfg=None, auth=None):
                "request_id": g.request_id, "identity_source": "dashboard"}
         return jsonify(pipeline.public(pipeline.process(req)))
 
+    @app.get("/api/decisions")
+    def decisions():
+        limit = int(min(max(int(request.args.get("limit", 200)), 1), 1000))
+        return jsonify(decisions=pipeline.recent_decisions(limit))
+
     @app.get("/api/stats")
     def stats():
         s = pipeline.stats()
-        s["simulator"] = sim.state
+        s["simulator"] = sim.snapshot()
         return jsonify(s)
+
+    @app.get("/api/datasets")
+    def dataset_list():
+        return jsonify(datasets=datasets.list_datasets())
+
+    @app.get("/api/datasets/preview")
+    def dataset_preview():
+        name = request.args.get("dataset", "synthetic")
+        n = int(min(max(int(request.args.get("n", 12)), 1), 50))
+        try:
+            return jsonify(rows=datasets.preview(name, n))
+        except Exception as e:
+            return jsonify(error=str(e)), 400
+
+    @app.post("/api/datasets/upload")
+    def dataset_upload():
+        f = request.files.get("file")
+        if not f:
+            return jsonify(error="choose a CSV or JSON file"), 400
+        try:
+            name = datasets.save_upload(f.filename, f)
+        except Exception as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(dataset=f"upload:{name}")
+
+    @app.post("/api/ratelimit/stress")
+    def ratelimit_stress():
+        d = request.get_json(force=True, silent=True) or {}
+        count = int(min(max(d.get("count", 100), 1), 1000))
+        identity = d.get("identity") or ("stress:" + uuid.uuid4().hex[:8])
+        now = time.time()
+        blocked, first = 0, None
+        for i in range(count):
+            allowed, seen = limiter.hit(identity, now)
+            if not allowed:
+                blocked += 1
+                first = first or i + 1
+                pipeline.record_rate_limited(
+                    {"method": "GET", "path": "/stress", "query": "", "body": "", "ts": now,
+                     "ip": identity, "user": identity, "label": None, "request_id": uuid.uuid4().hex,
+                     "identity_source": "stress"},
+                    seen, gw["rate_limit"]["max_requests"], gw["rate_limit"]["window_s"])
+        return jsonify(sent=count, allowed=count - blocked, blocked=blocked,
+                       first_block=first, identity=identity,
+                       limit=gw["rate_limit"]["max_requests"], window_s=gw["rate_limit"]["window_s"])
 
     @app.post("/api/simulate")
     def simulate():
         d = request.get_json(force=True, silent=True) or {}
-        mode = d.get("mode", "mixed")
-        if mode not in ["mixed", "normal", "recon"] + ATTACK_KINDS:
-            return jsonify(error="unknown mode"), 400
-        ok = sim.start(mode, int(min(max(d.get("sessions", 15), 1), 200)), bool(d.get("novel", False)))
-        return jsonify(started=ok)
+        dataset = d.get("dataset", "synthetic")
+        sessions = int(min(max(d.get("sessions", 15), 1), 1000))
+        rps = float(min(max(d.get("speed_rps", 8), 1), 50))
+        duration = float(min(max(d.get("duration_s", 0), 0), 600))
+        disabled = [a for a in d.get("disabled", []) if a in ("anomaly", "payload", "behavior")]
+        attack_types = [a for a in d.get("attack_types", []) if a in ATTACK_KINDS]
+        intensity = min(max(float(d.get("intensity", 0.3)), 0.0), 1.0)
+        try:
+            ok = sim.start(dataset, sessions, bool(d.get("novel", False)), delay=1 / rps,
+                           disabled=disabled, duration_s=duration, intensity=intensity,
+                           seed=int(d.get("seed", 99)), attack_types=attack_types,
+                           injection=bool(d.get("injection", False)))
+        except Exception as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(started=ok, state=sim.snapshot())
+
+    @app.post("/api/simulate/pause")
+    def pause():
+        return jsonify(ok=sim.pause(), state=sim.snapshot())
+
+    @app.post("/api/simulate/resume")
+    def unpause():
+        return jsonify(ok=sim.unpause(), state=sim.snapshot())
 
     @app.post("/api/simulate/stop")
     def stop():
-        sim.stop_flag = True
-        return jsonify(ok=True)
+        sim.stop()
+        return jsonify(ok=True, state=sim.snapshot())
 
     @app.post("/api/decisions/<int:rec_id>/adjudicate")
     def adjudicate(rec_id):
@@ -316,7 +479,7 @@ def create_app(pipeline, cfg=None, auth=None):
 
     @app.post("/api/reset")
     def reset():
-        sim.stop_flag = True
+        sim.stop()
         time.sleep(0.1)
         pipeline.reset_all()
         return jsonify(ok=True)

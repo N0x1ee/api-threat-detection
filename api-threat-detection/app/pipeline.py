@@ -198,7 +198,9 @@ class Pipeline:
                "ts": req["ts"], "ip": req.get("ip", ""), "user": req.get("user", ""),
                "method": req["method"], "path": req["path"],
                "payload": ((req.get("query") or "") + " " + (req.get("body") or "")).strip()[:300],
-               "label": req.get("label"), "fast_suspicious": suspicious,
+               "label": req.get("label"), "source_dataset": req.get("source_dataset"),
+               "expected_attack_type": req.get("expected_attack_type") or req.get("attack_type"),
+               "fast_suspicious": suspicious,
                "fast_reasons": fast_reasons, "rule_ids": rule_ids, "rules_version": self.fast.version,
                "cache_hit": cached, "override": None, "adjudication": None}
         if not suspicious and not force_ai:
@@ -238,7 +240,7 @@ class Pipeline:
                        agents={n: {"score": round(r.score, 3), "confidence": round(r.confidence, 3),
                                    "weight": round(weights[n], 3),
                                    "contribution": round(agg.contributions.get(n, 0.0), 4),
-                                   "reason": r.detail.get("reason", "")}
+                                   "reason": r.detail.get("reason", ""), "detail": r.detail}
                                for n, r in results.items()})
         rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         timings["total"] = rec["latency_ms"]
@@ -406,7 +408,8 @@ class Pipeline:
         keys = ["id", "ts", "ip", "user", "method", "path", "payload", "route", "score", "verdict",
                 "attack_type", "explanation", "agents", "latency_ms", "label", "override", "fast_reasons",
                 "mode", "degraded", "excluded", "policy_used", "thresholds", "request_id", "identity_source",
-                "timings", "rule_ids", "rules_version", "cache_hit", "adjudication"]
+                "timings", "rule_ids", "rules_version", "cache_hit", "adjudication",
+                "source_dataset", "expected_attack_type"]
         return {k: rec.get(k) for k in keys}
 
     @staticmethod
@@ -416,6 +419,11 @@ class Pipeline:
             return None
         at = lambda p: v[min(len(v) - 1, int(len(v) * p))]
         return {"p50": round(at(0.5), 3), "p95": round(at(0.95), 3), "p99": round(at(0.99), 3), "n": len(v)}
+
+    def recent_decisions(self, limit=200):
+        with self.lock:
+            recs = list(self.recent.values())[-limit:]
+        return [self.public(r) for r in reversed(recs)]
 
     def stats(self):
         with self.lock:
