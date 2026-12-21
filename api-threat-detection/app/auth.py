@@ -15,14 +15,18 @@ from .dbcompat import connect
 import threading
 import time
 
-from werkzeug.security import check_password_hash, generate_password_hash
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from werkzeug.security import check_password_hash
+
+HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16)
 
 ROLES = ("analyst", "admin")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 COOKIE_NAME = "atd_session"
 # A real hash of a random throwaway password: used for unknown usernames so the
 # response time does not reveal whether a username exists.
-_DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
+_DUMMY_HASH = HASHER.hash(secrets.token_hex(16))
 
 
 class AuthError(ValueError):
@@ -67,7 +71,7 @@ class Auth:
             if self.db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
                 raise AuthError(f"user {username!r} already exists")
             self.db.execute("INSERT INTO users (username, password_hash, role, created) VALUES (?,?,?,?)",
-                            (username, generate_password_hash(password), role, time.time()))
+                            (username, HASHER.hash(password), role, time.time()))
             self.db.commit()
 
     def set_password(self, username, password):
@@ -75,17 +79,33 @@ class Auth:
             raise AuthError(f"password must be at least {self.cfg['min_password_length']} characters")
         with self.lock:
             cur = self.db.execute("UPDATE users SET password_hash = ? WHERE username = ?",
-                                  (generate_password_hash(password), username))
+                                  (HASHER.hash(password), username))
             self.db.commit()
         if not cur.rowcount:
             raise AuthError(f"no user {username!r}")
         self.end_sessions_for(username)
 
-    def deactivate(self, username):
+    def set_role(self, username, role):
+        if role not in ROLES:
+            raise AuthError(f"role must be one of {ROLES}")
         with self.lock:
-            self.db.execute("UPDATE users SET active = 0 WHERE username = ?", (username,))
+            cur = self.db.execute("UPDATE users SET role = ? WHERE username = ?", (role, username))
             self.db.commit()
-        self.end_sessions_for(username)
+        if not cur.rowcount:
+            raise AuthError(f"no user {username!r}")
+        self.end_sessions_for(username)          # new role must be used on next login
+
+    def set_active(self, username, active):
+        with self.lock:
+            cur = self.db.execute("UPDATE users SET active = ? WHERE username = ?", (1 if active else 0, username))
+            self.db.commit()
+        if not cur.rowcount:
+            raise AuthError(f"no user {username!r}")
+        if not active:
+            self.end_sessions_for(username)
+
+    def deactivate(self, username):
+        self.set_active(username, False)
 
     def list_users(self):
         return [{"username": u, "role": r, "active": bool(a)} for u, r, a in
@@ -124,7 +144,19 @@ class Auth:
             raise AuthError("too many failed attempts, try again in a few minutes")
         row = self.db.execute("SELECT password_hash, role, active FROM users WHERE username = ?",
                               (username,)).fetchone()
-        ok = check_password_hash(row[0] if row else _DUMMY_HASH, password or "")
+        stored = row[0] if row else _DUMMY_HASH
+        try:
+            HASHER.verify(stored, password or "")
+            ok = True
+        except VerifyMismatchError:
+            ok = False
+        except InvalidHashError:                 # older scrypt hash from before Argon2id
+            ok = bool(row and check_password_hash(stored, password or ""))
+            if ok:
+                with self.lock:
+                    self.db.execute("UPDATE users SET password_hash = ? WHERE username = ?",
+                                    (HASHER.hash(password), username))
+                    self.db.commit()
         if not row or not ok or not row[2]:
             self.failures.setdefault((username, ip), []).append(time.time())
             self._event(username, ip, "unknown_user" if not row else ("inactive" if not row[2] else "bad_password"))
